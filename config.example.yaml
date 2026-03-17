@@ -1,0 +1,42 @@
+# p2pool-pool configuration
+# Copy to config.yaml and edit for your setup.
+
+# ── Miner-facing Stratum server ───────────────────────────────────────────────
+# Miners point their software (XMRig, etc.) at this host:port.
+# Use 0.0.0.0 to accept connections from any network interface.
+listen_host: "0.0.0.0"
+listen_port: 3333
+
+# ── Upstream P2Pool connection ────────────────────────────────────────────────
+# Your P2Pool node's Stratum port. If running on the same machine, use
+# a different port than 3333 for P2Pool (e.g. 3334) to avoid conflict.
+p2pool_host: "127.0.0.1"
+p2pool_port: 3334
+
+# ── Operator wallet ───────────────────────────────────────────────────────────
+# Your Monero wallet address. P2Pool will pay all rewards here.
+# p2pool-splitter then distributes proportionally to each worker.
+operator_wallet: "48..."
+
+# ── Hashrate tracking ─────────────────────────────────────────────────────────
+# How often (seconds) to write hashrate.json for p2pool-splitter.
+hashrate_export_interval: 60
+
+# Where to write the live hashrate snapshot. p2pool-splitter reads this file
+# to know each worker's current contribution before calculating splits.
+hashrate_file: "hashrate.json"
+
+# How many seconds of share history to use when computing per-worker hashrate.
+# Longer window = smoother values but slower to react when miners join or leave.
+hashrate_window: 600    # 10 minutes
+
+# ── Mining difficulty ─────────────────────────────────────────────────────────
+# Starting difficulty sent to miners. This controls how often miners submit
+# shares — lower = more frequent shares (better hashrate tracking accuracy),
+# higher = fewer shares (lower bandwidth). Tune to your hardware.
+# Typical GPU: 10000–50000. Typical ASIC: 100000+
+start_difficulty: 10000
+
+# ── Logging ───────────────────────────────────────────────────────────────────
+verbose: false
+# log_file: "p2pool-pool.log"
