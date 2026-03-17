@@ -3,41 +3,39 @@
 p2pool-pool — Stratum proxy that bridges miners to a P2Pool node.
 
 Architecture:
-  Miners connect here via the standard Stratum protocol using any miner
-  software (XMRig, etc.). They authenticate with just a worker name — no
-  wallet address required. p2pool-pool holds a single upstream connection
-  to P2Pool using the operator's wallet, forwards jobs to all connected
-  miners, collects their shares, and tracks per-worker hashrate.
+  Miners connect here via Monero Stratum (the same protocol XMRig uses with
+  P2Pool directly). They authenticate with just a worker name — no wallet
+  address required. p2pool-pool holds a single upstream connection to P2Pool
+  using the operator's wallet, forwards jobs to all connected miners, collects
+  their shares, and tracks per-worker hashrate.
 
-  The hashrate data is written to hashrate.json so that p2pool-splitter
-  can pay each worker proportionally based on actual measured contribution
-  rather than a static config file.
+  The hashrate data is written to hashrate.json so that p2pool-splitter can
+  pay each worker proportionally based on actual measured contribution rather
+  than a static config file.
 
   Flow:
-    1. Miner connects → p2pool-pool sends subscribe + authorize responses
-    2. P2Pool sends a new job → p2pool-pool broadcasts it to all miners
-    3. Miner finds a share → p2pool-pool validates difficulty, records share,
-       forwards to P2Pool if it meets upstream difficulty
-    4. Every 60s → p2pool-pool writes hashrate.json with live H/s per worker
+    1. Miner connects and sends "login" with a worker name
+    2. p2pool-pool responds with a session ID and the current job
+    3. When P2Pool sends a new job, p2pool-pool broadcasts it to all miners
+    4. Miner finds a share and sends "submit"
+    5. p2pool-pool records the share for hashrate tracking, forwards to P2Pool
+    6. Every 60s, p2pool-pool writes hashrate.json for p2pool-splitter
 
-  Stratum messages handled:
-    mining.subscribe   — miner registers for work
-    mining.authorize   — miner authenticates (username = worker name)
-    mining.notify      — server pushes new job to miner
-    mining.submit      — miner submits a found share
-    mining.set_difficulty — server tells miner what difficulty to target
+  Monero Stratum protocol (used by XMRig and P2Pool):
+    login   — miner authenticates (worker name as login, password ignored)
+    job     — server pushes a new mining job to the miner
+    submit  — miner submits a found share
+    keepalived — heartbeat (miner → server, server replies with keepalived)
 
 Usage: python server.py --config config.yaml
 """
 
 import argparse
 import asyncio
-import hashlib
 import json
 import logging
-import os
-import struct
 import time
+import uuid
 from collections import defaultdict, deque
 from pathlib import Path
 
@@ -80,13 +78,14 @@ class Config:
         self.listen_host: str = data.get("listen_host", "0.0.0.0")
         self.listen_port: int = int(data.get("listen_port", 3333))
 
-        # Upstream P2Pool Stratum — where we forward work and shares
+        # Upstream P2Pool Stratum — where we forward work and shares.
+        # Run P2Pool on a different port (e.g. 3334) to avoid conflict with us.
         self.p2pool_host: str = data.get("p2pool_host", "127.0.0.1")
-        self.p2pool_port: int = int(data.get("p2pool_port", 3333))
+        self.p2pool_port: int = int(data.get("p2pool_port", 3334))
 
-        # Operator's Monero wallet address — used as the username when
-        # connecting to P2Pool upstream. All payouts go to this wallet,
-        # then p2pool-splitter distributes to individual workers.
+        # Operator's Monero wallet address — used as the login when connecting
+        # to P2Pool. All P2Pool payouts go to this wallet; p2pool-splitter
+        # then distributes to individual workers.
         self.operator_wallet: str = data.get("operator_wallet", "")
         if not self.operator_wallet:
             raise ValueError("operator_wallet is required in config")
@@ -97,14 +96,9 @@ class Config:
         # Path to write the live hashrate snapshot
         self.hashrate_file: str = data.get("hashrate_file", "hashrate.json")
 
-        # How many seconds of share history to use when computing hashrate.
-        # Longer = smoother but slower to react to miners joining/leaving.
-        self.hashrate_window: int = int(data.get("hashrate_window", 600))  # 10 minutes
-
-        # Difficulty sent to miners. Stratum difficulty is a floating-point
-        # value; the actual hash target is derived from it.
-        # Start low so miners find shares quickly, then auto-adjust if needed.
-        self.start_difficulty: float = float(data.get("start_difficulty", 10000))
+        # How many seconds of share history to use when estimating hashrate.
+        # Longer = smoother values but slower to react to miners joining/leaving.
+        self.hashrate_window: int = int(data.get("hashrate_window", 600))  # 10 min
 
         self.verbose: bool = bool(data.get("verbose", False))
         self.log_file: str | None = data.get("log_file")
@@ -128,22 +122,27 @@ class Config:
 class ShareTracker:
     """
     Records the timestamp and difficulty of every accepted share per worker.
-    Hashrate is estimated as: sum(difficulty) / time_window_seconds.
-    Old entries outside the window are pruned on each update.
+
+    Hashrate is estimated as: sum(share_difficulty) / elapsed_window_seconds.
+    This is the same method used by real pools — each share represents a
+    known amount of hashing work (proportional to its difficulty), so
+    dividing by time gives an accurate average hash rate.
+
+    Old entries outside the rolling window are pruned automatically.
     """
 
     def __init__(self, window_seconds: int):
         self.window = window_seconds
-        # worker_name → deque of (timestamp, difficulty) tuples
+        # worker_name → deque of (unix_timestamp, difficulty) tuples
         self._shares: dict[str, deque] = defaultdict(deque)
 
     def record(self, worker: str, difficulty: float) -> None:
-        """Record one accepted share for a worker."""
+        """Record one accepted share for a worker at the current time."""
         self._shares[worker].append((time.time(), difficulty))
         self._prune(worker)
 
     def _prune(self, worker: str) -> None:
-        """Remove share records older than the hashrate window."""
+        """Drop share records older than the hashrate window."""
         cutoff = time.time() - self.window
         q = self._shares[worker]
         while q and q[0][0] < cutoff:
@@ -151,8 +150,8 @@ class ShareTracker:
 
     def hashrates(self) -> dict[str, float]:
         """
-        Return estimated hashrate (H/s) for every worker that has submitted
-        at least one share in the current window.
+        Return estimated hashrate (H/s) for every active worker.
+        Workers with no shares in the current window are excluded.
         """
         result = {}
         now = time.time()
@@ -162,9 +161,8 @@ class ShareTracker:
                 continue
             elapsed = now - q[0][0]
             if elapsed < 1:
-                elapsed = 1
+                elapsed = 1  # avoid division by zero on first share
             total_difficulty = sum(d for _, d in q)
-            # Hashrate ≈ total difficulty / elapsed time
             result[worker] = total_difficulty / elapsed
         return result
 
@@ -182,164 +180,263 @@ class ShareTracker:
 
 
 # ---------------------------------------------------------------------------
-# Upstream connection to P2Pool
+# Upstream connection to P2Pool (Monero Stratum protocol)
 # ---------------------------------------------------------------------------
 
 class P2PoolUpstream:
     """
-    Manages one persistent Stratum connection to the P2Pool node.
-    Authenticates with the operator wallet, receives jobs, and forwards
-    share submissions from miners.
+    Manages one persistent Monero Stratum connection to the P2Pool node.
 
-    When a new job arrives from P2Pool, on_job(job_params) is called so
-    the proxy can broadcast it to all connected miners.
+    Monero Stratum login flow:
+      → {"method": "login", "params": {"login": "<wallet>", "pass": "x",
+                                        "agent": "p2pool-pool/1.0.0"}, "id": 1}
+      ← {"id": 1, "result": {"id": "<session>", "job": {...}, "status": "OK"}}
+
+    Subsequent job notifications from P2Pool arrive as:
+      ← {"method": "job", "params": {"blob": "...", "job_id": "...",
+                                      "target": "...", "height": ...,
+                                      "seed_hash": "..."}}
+
+    Share submission:
+      → {"method": "submit", "params": {"id": "<session>", "job_id": "...",
+                                         "nonce": "...", "result": "..."}, "id": 2}
+      ← {"id": 2, "result": {"status": "OK"}}   (or error)
     """
 
     def __init__(self, host: str, port: int, wallet: str):
         self.host = host
         self.port = port
         self.wallet = wallet
-        self.on_job = None          # callback(job_params) set by StratumProxy
+        self.on_job = None                      # callback(job_dict) set by StratumProxy
         self._writer: asyncio.StreamWriter | None = None
-        self._id = 0
+        self._msg_id = 0
         self._pending: dict[int, asyncio.Future] = {}
-        self.current_job: dict | None = None
-        self.difficulty: float = 1.0
+        self.session_id: str = ""               # assigned by P2Pool after login
+        self.current_job: dict | None = None    # latest job params from P2Pool
+        self.difficulty: float = 1.0            # current upstream difficulty
 
     def _next_id(self) -> int:
-        self._id += 1
-        return self._id
+        self._msg_id += 1
+        return self._msg_id
 
     async def connect(self) -> None:
-        """Connect to P2Pool and complete the subscribe + authorize handshake."""
+        """
+        Open a TCP connection to P2Pool and perform the Monero Stratum login.
+        Starts a background task to continuously read incoming messages.
+        """
         log.info(f"Connecting to P2Pool at {self.host}:{self.port}")
         reader, self._writer = await asyncio.open_connection(self.host, self.port)
         asyncio.ensure_future(self._read_loop(reader))
 
-        # Step 1: subscribe — tells P2Pool we want to receive work
-        await self._send({"id": self._next_id(), "method": "mining.subscribe",
-                           "params": [f"p2pool-pool/{__version__}"]})
+        # Send login — P2Pool authenticates by wallet address.
+        # Register the pending future BEFORE sending so _dispatch can resolve it.
+        # On success, P2Pool responds with a session ID and the first job.
+        login_id = self._next_id()
+        loop = asyncio.get_running_loop()
+        login_future: asyncio.Future = loop.create_future()
+        self._pending[login_id] = login_future
 
-        # Step 2: authorize — identify ourselves with the operator wallet
-        # P2Pool uses the wallet address as the username; password is ignored.
-        await self._send({"id": self._next_id(), "method": "mining.authorize",
-                           "params": [self.wallet, "x"]})
+        await self._send({
+            "id": login_id,
+            "method": "login",
+            "params": {
+                "login": self.wallet,
+                "pass": "x",
+                "agent": f"p2pool-pool/{__version__}",
+                "rigid": "",    # optional rig ID
+            },
+        })
+        log.info("Login sent to P2Pool — waiting for job")
 
-        log.info("Connected and authorized with P2Pool")
+        # Block until P2Pool confirms login (delivers session ID + first job).
+        # _dispatch handles the response and resolves this future.
+        try:
+            await asyncio.wait_for(login_future, timeout=30)
+        except asyncio.TimeoutError:
+            raise ConnectionError("P2Pool login timed out — check wallet and port")
 
-    async def submit(self, worker: str, job_id: str, nonce: str,
-                     result: str, nonce2: str) -> bool:
+    async def submit(self, session_id: str, job_id: str,
+                     nonce: str, result: str) -> bool:
         """
-        Forward a miner's share submission to P2Pool.
-        Returns True if P2Pool accepted it.
+        Forward a miner's share to P2Pool.
+
+        Monero Stratum submit params:
+          id      — the miner's P2Pool session ID (we use our own upstream session)
+          job_id  — the job this share was found for
+          nonce   — 8-hex-char nonce the miner found
+          result  — 64-hex-char hash result
+
+        Returns True if P2Pool responds with status "OK".
         """
         msg_id = self._next_id()
-        future: asyncio.Future = asyncio.get_event_loop().create_future()
+        loop = asyncio.get_running_loop()
+        future: asyncio.Future = loop.create_future()
         self._pending[msg_id] = future
+
         await self._send({
             "id": msg_id,
-            "method": "mining.submit",
-            "params": [self.wallet, job_id, nonce2, nonce, result],
+            "method": "submit",
+            "params": {
+                "id": self.session_id,   # our upstream session, not the miner's
+                "job_id": job_id,
+                "nonce": nonce,
+                "result": result,
+            },
         })
+
         try:
             return await asyncio.wait_for(future, timeout=10)
         except asyncio.TimeoutError:
             log.warning("P2Pool share submission timed out")
+            self._pending.pop(msg_id, None)
             return False
 
     async def _send(self, obj: dict) -> None:
         if self._writer:
-            line = json.dumps(obj) + "\n"
-            self._writer.write(line.encode())
+            self._writer.write((json.dumps(obj) + "\n").encode())
             await self._writer.drain()
 
     async def _read_loop(self, reader: asyncio.StreamReader) -> None:
         """
-        Continuously read messages from P2Pool and dispatch them:
-          - mining.notify  → store current job, call on_job callback
-          - mining.set_difficulty → update stored difficulty
-          - result messages → resolve pending futures (for share submissions)
+        Read newline-delimited JSON messages from P2Pool and dispatch:
+          - login response   → store session ID, deliver first job
+          - "job" method     → store current job, call on_job callback
+          - submit response  → resolve the waiting Future for that msg ID
         """
         buffer = b""
         while True:
             try:
                 chunk = await reader.read(4096)
                 if not chunk:
-                    log.warning("P2Pool connection closed")
+                    log.warning("P2Pool upstream connection closed")
                     return
                 buffer += chunk
                 while b"\n" in buffer:
                     line, buffer = buffer.split(b"\n", 1)
-                    self._handle(json.loads(line.decode()))
+                    line = line.strip()
+                    if line:
+                        self._dispatch(json.loads(line.decode()))
             except Exception as e:
                 log.error(f"P2Pool read error: {e}")
                 return
 
-    def _handle(self, msg: dict) -> None:
+    def _dispatch(self, msg: dict) -> None:
+        """Route an incoming P2Pool message to the appropriate handler."""
         method = msg.get("method")
-        if method == "mining.notify":
-            self.current_job = msg["params"]
-            log.debug(f"New job from P2Pool: {msg['params'][0]}")
+        msg_id = msg.get("id")
+
+        if method == "job":
+            # Unsolicited job notification — P2Pool found a new block template
+            job = msg.get("params", {})
+            self._store_job(job)
             if self.on_job:
-                asyncio.ensure_future(self.on_job(msg["params"]))
-        elif method == "mining.set_difficulty":
-            self.difficulty = float(msg["params"][0])
-            log.debug(f"P2Pool difficulty: {self.difficulty}")
-        elif "id" in msg and msg["id"] in self._pending:
-            # This is a response to one of our share submissions
-            future = self._pending.pop(msg["id"])
-            if not future.done():
-                future.set_result(bool(msg.get("result")))
+                asyncio.ensure_future(self.on_job(job))
+
+        elif msg_id is not None and msg_id in self._pending:
+            # Response to one of our requests (login or submit)
+            future = self._pending.pop(msg_id)
+            result = msg.get("result", {})
+            error = msg.get("error")
+
+            if error:
+                log.warning(f"P2Pool error (id={msg_id}): {error}")
+                if not future.done():
+                    future.set_result(False)
+                return
+
+            # Login response — result contains session ID and first job
+            if isinstance(result, dict) and "id" in result:
+                self.session_id = result["id"]
+                log.info(f"P2Pool login OK — session {self.session_id[:8]}…")
+                job = result.get("job")
+                if job:
+                    self._store_job(job)
+                    if self.on_job:
+                        asyncio.ensure_future(self.on_job(job))
+                if not future.done():
+                    future.set_result(True)
+            else:
+                # Submit response — result is {"status": "OK"} or similar
+                accepted = isinstance(result, dict) and result.get("status") == "OK"
+                if not future.done():
+                    future.set_result(accepted)
+
+    def _store_job(self, job: dict) -> None:
+        """Cache the latest job and extract its difficulty."""
+        self.current_job = job
+        # P2Pool encodes difficulty in the "target" field as a 4- or 8-byte
+        # little-endian hex value. A smaller target = higher difficulty.
+        target_hex = job.get("target", "")
+        if target_hex:
+            try:
+                self.difficulty = self._target_to_difficulty(target_hex)
+            except Exception:
+                pass  # keep the last known difficulty on parse failure
+        log.debug(f"Job stored: id={job.get('job_id','?')} "
+                  f"height={job.get('height','?')} diff={self.difficulty:.0f}")
+
+    @staticmethod
+    def _target_to_difficulty(target_hex: str) -> float:
+        """
+        Convert a Monero Stratum target hex string to a difficulty value.
+
+        P2Pool sends target as an 8-hex-char (4-byte) little-endian integer.
+        Difficulty = 2^32 / target_uint32  (standard Monero formula).
+        """
+        # Pad to 8 chars if shorter
+        target_hex = target_hex.zfill(8)
+        target_bytes = bytes.fromhex(target_hex[:8])
+        target_uint32 = int.from_bytes(target_bytes, byteorder="little")
+        if target_uint32 == 0:
+            return 1.0
+        return (2 ** 32) / target_uint32
 
 
 # ---------------------------------------------------------------------------
-# Per-miner session
+# Per-miner session (Monero Stratum)
 # ---------------------------------------------------------------------------
 
 class MinerSession:
     """
-    Represents one connected miner. Handles the Stratum handshake,
-    receives share submissions, and forwards them upstream.
+    Represents one connected miner.
+
+    Handles the Monero Stratum protocol:
+      login      — miner identifies with a worker name
+      submit     — miner submits a found share
+      keepalived — heartbeat ping (we reply immediately)
+
+    On login, we respond with a unique session ID and the current job.
+    On submit, we record the share for hashrate tracking and forward
+    to P2Pool upstream.
     """
 
     def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
-                 upstream: P2PoolUpstream, tracker: ShareTracker,
-                 start_difficulty: float):
+                 upstream: P2PoolUpstream, tracker: ShareTracker):
         self.reader = reader
         self.writer = writer
         self.upstream = upstream
         self.tracker = tracker
-        self.difficulty = start_difficulty
         self.worker_name: str = "unknown"
+        self.session_id: str = str(uuid.uuid4()).replace("-", "")[:32]
         self.authorized: bool = False
-        self._id = 0
         addr = writer.get_extra_info("peername")
         self.addr = f"{addr[0]}:{addr[1]}" if addr else "?"
 
-    def _next_id(self) -> int:
-        self._id += 1
-        return self._id
-
-    async def send(self, obj: dict) -> None:
+    async def _send(self, obj: dict) -> None:
         try:
-            line = json.dumps(obj) + "\n"
-            self.writer.write(line.encode())
+            self.writer.write((json.dumps(obj) + "\n").encode())
             await self.writer.drain()
         except Exception:
             pass
 
-    async def send_job(self, job_params: list) -> None:
+    async def push_job(self, job: dict) -> None:
         """Push a new mining job to this miner."""
         if not self.authorized:
             return
-        await self.send({
-            "id": None,
-            "method": "mining.notify",
-            "params": job_params,
-        })
+        await self._send({"method": "job", "params": job})
 
     async def run(self) -> None:
-        """Main loop: read Stratum messages from the miner and handle them."""
+        """Main read loop — process all incoming Stratum messages from this miner."""
         log.info(f"Miner connected from {self.addr}")
         buffer = b""
         try:
@@ -350,89 +447,101 @@ class MinerSession:
                 buffer += chunk
                 while b"\n" in buffer:
                     line, buffer = buffer.split(b"\n", 1)
-                    try:
-                        await self._handle(json.loads(line.decode()))
-                    except Exception as e:
-                        log.debug(f"[{self.worker_name}] Parse error: {e}")
+                    line = line.strip()
+                    if line:
+                        try:
+                            await self._dispatch(json.loads(line.decode()))
+                        except Exception as e:
+                            log.debug(f"[{self.worker_name}] Message error: {e}")
         except Exception as e:
-            log.debug(f"[{self.worker_name}] Connection error: {e}")
+            log.debug(f"[{self.worker_name}] Connection dropped: {e}")
         finally:
             log.info(f"Miner disconnected: {self.worker_name} ({self.addr})")
-            self.writer.close()
+            try:
+                self.writer.close()
+            except Exception:
+                pass
 
-    async def _handle(self, msg: dict) -> None:
+    async def _dispatch(self, msg: dict) -> None:
         method = msg.get("method")
         msg_id = msg.get("id")
 
-        if method == "mining.subscribe":
-            # Miner is registering for work. Reply with a subscription ID and
-            # the extranonce (a prefix added to each share's nonce field).
-            # We use a fixed extranonce; real pools vary this per miner.
-            await self.send({
-                "id": msg_id,
-                "result": [
-                    [["mining.set_difficulty", "1"],
-                     ["mining.notify", "1"]],
-                    "00000000",  # extranonce1
-                    4,           # extranonce2 size in bytes
-                ],
-                "error": None,
-            })
-            # Immediately tell the miner what difficulty to target
-            await self.send({
-                "id": None,
-                "method": "mining.set_difficulty",
-                "params": [self.difficulty],
-            })
+        if method == "login":
+            await self._handle_login(msg_id, msg.get("params", {}))
+        elif method == "submit":
+            await self._handle_submit(msg_id, msg.get("params", {}))
+        elif method == "keepalived":
+            # Heartbeat — miner just wants to know we're still here
+            await self._send({"id": msg_id, "result": {"status": "KEEPALIVED"},
+                              "error": None})
+        else:
+            log.debug(f"[{self.worker_name}] Unknown method: {method}")
 
-        elif method == "mining.authorize":
-            # Miner identifies itself. We use the username as the worker name
-            # so p2pool-splitter can map hashrate → payout address.
-            self.worker_name = (msg.get("params") or ["worker"])[0]
-            self.authorized = True
-            await self.send({"id": msg_id, "result": True, "error": None})
-            log.info(f"Worker authorized: {self.worker_name} ({self.addr})")
-            # Send the current job immediately so the miner can start working
-            if self.upstream.current_job:
-                await self.send_job(self.upstream.current_job)
-
-        elif method == "mining.submit":
-            await self._handle_submit(msg_id, msg.get("params", []))
-
-    async def _handle_submit(self, msg_id: int, params: list) -> None:
+    async def _handle_login(self, msg_id: int, params: dict) -> None:
         """
-        Process a share submission from the miner:
-          1. Record the share in the hashrate tracker (always, for stats)
-          2. Check if it meets the upstream P2Pool difficulty
-          3. If yes, forward to P2Pool and relay the accept/reject response
+        Authenticate the miner. We use the login field as the worker name
+        so p2pool-splitter can map hashrate to payout addresses.
+
+        Response includes:
+          id  — session ID we assign to this miner
+          job — the current P2Pool job so the miner can start immediately
         """
-        if not params or len(params) < 5:
-            await self.send({"id": msg_id, "result": False,
-                             "error": [20, "Invalid submit", None]})
+        self.worker_name = params.get("login", "worker") or "worker"
+        self.authorized = True
+
+        job = self.upstream.current_job or {}
+        await self._send({
+            "id": msg_id,
+            "result": {
+                "id": self.session_id,
+                "job": job,
+                "status": "OK",
+            },
+            "error": None,
+        })
+        log.info(f"Worker authorized: {self.worker_name} ({self.addr})")
+
+    async def _handle_submit(self, msg_id: int, params: dict) -> None:
+        """
+        Process a share submission from the miner.
+
+        Monero Stratum submit params (dict):
+          id      — miner's session ID
+          job_id  — which job this share belongs to
+          nonce   — 8-hex-char nonce
+          result  — 64-hex-char hash result
+
+        Steps:
+          1. Record the share for hashrate tracking (always, regardless of difficulty)
+          2. Forward to P2Pool upstream and relay the accept/reject response
+        """
+        job_id = params.get("job_id", "")
+        nonce  = params.get("nonce", "")
+        result = params.get("result", "")
+
+        if not job_id or not nonce or not result:
+            await self._send({"id": msg_id, "result": None,
+                              "error": {"code": -1, "message": "Missing params"}})
             return
 
-        _worker, job_id, nonce2, nonce, result = params[:5]
+        # Always count the share for hashrate tracking.
+        # Use the upstream difficulty since we don't do per-miner vardiff yet.
+        self.tracker.record(self.worker_name, self.upstream.difficulty)
 
-        # Record this share for hashrate tracking regardless of upstream result.
-        # Each share represents difficulty * hashes of work done.
-        self.tracker.record(self.worker_name, self.difficulty)
+        # Forward to P2Pool and wait for the response
+        accepted = await self.upstream.submit(
+            self.session_id, job_id, nonce, result
+        )
 
-        # Only forward to P2Pool if the share meets P2Pool's current difficulty.
-        # Miners work at a lower difficulty than P2Pool so they find shares
-        # more frequently; only a fraction of those shares meet P2Pool's bar.
-        if self.difficulty >= self.upstream.difficulty:
-            accepted = await self.upstream.submit(
-                self.worker_name, job_id, nonce, result, nonce2
-            )
-            log.debug(f"[{self.worker_name}] Share → P2Pool: "
-                      f"{'accepted' if accepted else 'rejected'}")
-        else:
-            # Share meets our pool difficulty but not P2Pool's — still count it
-            # for hashrate, just don't bother forwarding upstream.
-            accepted = True
-            log.debug(f"[{self.worker_name}] Share accepted (below P2Pool diff)")
+        status = "OK" if accepted else "REJECTED"
+        log.debug(f"[{self.worker_name}] Share {status} "
+                  f"(job {job_id[:8]}… nonce {nonce})")
 
-        await self.send({"id": msg_id, "result": accepted, "error": None})
+        await self._send({
+            "id": msg_id,
+            "result": {"status": status},
+            "error": None,
+        })
 
 
 # ---------------------------------------------------------------------------
@@ -441,9 +550,9 @@ class MinerSession:
 
 class StratumProxy:
     """
-    Orchestrates the upstream P2Pool connection and all miner sessions.
-    Broadcasts new jobs to every connected miner and periodically writes
-    the hashrate snapshot for p2pool-splitter to consume.
+    Ties together the P2Pool upstream and all miner sessions.
+    Broadcasts new jobs to every connected miner and periodically
+    exports hashrate data for p2pool-splitter.
     """
 
     def __init__(self, config: Config):
@@ -455,42 +564,44 @@ class StratumProxy:
         self.tracker = ShareTracker(config.hashrate_window)
         self.sessions: list[MinerSession] = []
 
-    async def _broadcast_job(self, job_params: list) -> None:
-        """Send a new job from P2Pool to every connected miner."""
+    async def _broadcast_job(self, job: dict) -> None:
+        """Forward a new job from P2Pool to every connected miner."""
         if not self.sessions:
             return
-        log.debug(f"Broadcasting job to {len(self.sessions)} miner(s)")
+        log.debug(f"Broadcasting job {job.get('job_id','?')[:8]}… "
+                  f"to {len(self.sessions)} miner(s)")
         await asyncio.gather(
-            *(s.send_job(job_params) for s in self.sessions),
+            *(s.push_job(job) for s in self.sessions),
             return_exceptions=True,
         )
 
     async def _handle_miner(self, reader: asyncio.StreamReader,
                              writer: asyncio.StreamWriter) -> None:
-        """Called by asyncio for each new miner TCP connection."""
-        session = MinerSession(
-            reader, writer, self.upstream, self.tracker, self.cfg.start_difficulty
-        )
+        """Called by asyncio for each new incoming miner connection."""
+        session = MinerSession(reader, writer, self.upstream, self.tracker)
         self.sessions.append(session)
         try:
             await session.run()
         finally:
-            self.sessions.remove(session)
+            if session in self.sessions:
+                self.sessions.remove(session)
 
-    async def _export_hashrate(self) -> None:
+    async def _export_loop(self) -> None:
         """
-        Periodically write hashrate.json so p2pool-splitter can read live
-        per-worker hashrates instead of relying on static config values.
+        Periodically write hashrate.json with live per-worker H/s estimates.
+        p2pool-splitter reads this file to determine payout proportions.
         """
         while True:
             await asyncio.sleep(self.cfg.hashrate_export_interval)
             snapshot = self.tracker.snapshot()
-            path = Path(self.cfg.hashrate_file)
-            path.write_text(json.dumps(snapshot, indent=2))
+            Path(self.cfg.hashrate_file).write_text(json.dumps(snapshot, indent=2))
             workers = snapshot["workers"]
-            log.info(f"Hashrate exported ({len(workers)} worker(s)): "
-                     + ", ".join(f"{w['name']} {w['hashrate']:.0f} H/s"
-                                 for w in workers))
+            if workers:
+                log.info("Hashrate: " + ", ".join(
+                    f"{w['name']} {w['hashrate']:.0f} H/s" for w in workers
+                ))
+            else:
+                log.info("Hashrate: no active workers")
 
     async def run(self) -> None:
         await self.upstream.connect()
@@ -504,7 +615,7 @@ class StratumProxy:
         async with server:
             await asyncio.gather(
                 server.serve_forever(),
-                self._export_hashrate(),
+                self._export_loop(),
             )
 
 
